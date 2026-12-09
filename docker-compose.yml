@@ -2,7 +2,7 @@ version: "3.7"
 
 services:
   ssh:
-    image: ghcr.io/phaus/umbrel-ssh:0.0.1-alpha
+    image: ghcr.io/phaus/umbrel-ssh:0.0.2-alpha
     privileged: true
     ports:
       - "16161:16161"

@@ -40,14 +40,34 @@ jobs:
           # CI placeholder key (generated for this repo's CI only, no private part committed)
           KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILSCqmhuV9y8tK3BqrlbKmz1WHOWv8r2JwLuRDHUDvdd ci-placeholder'
           BODY=$(jq -n --arg key "$KEY" '{key: $key, comment: "ci test", targets: ["root", "umbrel"]}')
-          ID=$(curl -sf -X POST http://localhost:16161/api/keys \
-            -H 'Content-Type: application/json' -d "$BODY" | jq -r '.id')
+          RESP=$(curl -sf -X POST http://localhost:16161/api/keys \
+            -H 'Content-Type: application/json' -d "$BODY")
+          ID=$(echo "$RESP" | jq -r '.id')
           [ -n "$ID" ] && [ "$ID" != "null" ] || (echo "Adding key failed" && docker logs umbrel-ssh-ci && exit 1)
 
           curl -sf http://localhost:16161/api/keys | jq -e '.keys | length == 1' > /dev/null
 
+          echo "Testing PQ classification..."
+          curl -sf http://localhost:16161/api/keys \
+            | jq -e '.keys[0].algorithm == "ssh-ed25519" and .keys[0].family == "classical" and .keys[0].pq == false' > /dev/null \
+            || (echo "PQ classification missing" && exit 1)
+
+          echo "Testing classical key warning..."
+          RESP2=$(curl -sf -X POST http://localhost:16161/api/keys \
+            -H 'Content-Type: application/json' -d "$BODY")
+          echo "$RESP2" | jq -e '.warning | test("post-quantum")' > /dev/null \
+            || (echo "classical key warning missing" && exit 1)
+          ID2=$(echo "$RESP2" | jq -r '.id')
+
+          echo "Testing DSA rejection..."
+          DSA_KEY='ssh-dss AAAAB3NzaC1kc3MAAACIBPLACEHOLDERBODYFORTHECIREJECTTEST000000'
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:16161/api/keys \
+            -H 'Content-Type: application/json' -d "$(jq -n --arg key "$DSA_KEY" '{key: $key}')")
+          [ "$CODE" = "400" ] || (echo "DSA key should be rejected with 400, got $CODE" && docker logs umbrel-ssh-ci && exit 1)
+
           echo "Testing delete..."
           curl -sf -X DELETE "http://localhost:16161/api/keys/$ID" | jq -e --arg id "$ID" '.deleted == $id' > /dev/null
+          curl -sf -X DELETE "http://localhost:16161/api/keys/$ID2" | jq -e --arg id "$ID2" '.deleted == $id' > /dev/null
           curl -sf http://localhost:16161/api/keys | jq -e '.keys | length == 0' > /dev/null
 
           echo "All tests passed!"

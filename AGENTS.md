@@ -41,8 +41,17 @@ keys.json             # (runtime, mounted) key collection — DO NOT commit real
   Runs at container start (boot phase of umbrel) and after every add/remove.
   Managed markers (comment prefix `# managed by umbrel-ssh`) wrap the app's
   section so foreign keys in the same file are preserved.
-- **Validation**: every key is checked with `ssh-keygen -l -f` before it
-  enters the collection. Invalid keys are rejected with a 400 response.
+- **Validation**: every key is checked before it enters the collection.
+  Invalid keys are rejected with a 400 response. Fingerprints are computed
+  locally from the key blob (SHA256), not taken from `ssh-keygen` output.
+- **PQ check** (`classify_key`): every key is classified as `pq` or
+  `classical` from its type token (markers: mldsa/ml-dsa/dilithium,
+  slh-dsa/sphincs, xmss/falcon/picnic/maysa; `@openssh.com` suffix and
+  `ssh-` prefix stripped). `ssh-dss` and RSA < 2048 bits are rejected;
+  `REQUIRE_PQ=1` refuses classical keys. The image ships OpenSSH 10.6
+  (alpine 3.25), which parses current PQ types natively; key types the
+  installed ssh-keygen cannot parse get a structural wire-format check
+  (`structural_validate`) instead of `ssh-keygen -l -f`.
 - **Permissions**: `.ssh` dir `700`, `authorized_keys` `600`. Files for
   `umbrel` get `uid 1000/gid 1000` (chown), `root` files stay `0:0`.
 

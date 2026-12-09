@@ -14,6 +14,9 @@ them on every boot of the container.
   (selectable per key or for all keys)
 - **Boot sync** — on container start, `authorized_keys` files are rebuilt
   from the collection, so host-side edits or OS updates can't lock you out
+- **Post-quantum check** — every key is classified as PQ (e.g.
+  `ssh-mldsa44-ed25519`) or classical; DSA and RSA keys below 2048 bits
+  are rejected
 - **Safety** — a key that is managed by the app can never be lost: it lives
   in the collection, not only in `authorized_keys`
 
@@ -28,9 +31,27 @@ keys.json (collection)  ──sync on boot / on change──▶  /root/.ssh/auth
 
 The container runs privileged and mounts the host's `/root` and `/home`
 directories. The sync service (Python 3 stdlib only) validates every key
-(`ssh-keygen -l -f`) before it is written, keeps file permissions strict
+before it is written, keeps file permissions strict
 (`700` for `.ssh`, `600` for `authorized_keys`) and preserves the ownership
 of the `umbrel` user (`uid 1000`).
+
+## Post-quantum check
+
+Every key in the collection is classified by algorithm, on every read —
+existing collections need no migration:
+
+| Class | Examples | Meaning |
+|---|---|---|
+| **PQ** | `ssh-mldsa44-ed25519` | Post-quantum key (hybrid ML-DSA-44 + Ed25519). The host sshd must support the algorithm: OpenSSH 10.6+ by default, or 10.4+ with `PubkeyAcceptedAlgorithms` configured. |
+| **classical** | `ssh-ed25519`, `ecdsa-*`, `ssh-rsa` | Not post-quantum. Quantum resistance comes from the hybrid key exchange (`mlkem768x25519-sha256`, OpenSSH 10.0+ default), not from the key itself. |
+| **rejected** | `ssh-dss`, RSA < 2048 bits | Refused on add: DSA support was removed in OpenSSH 10.0; small RSA keys are weak. |
+
+Set `REQUIRE_PQ=1` to refuse classical keys entirely.
+
+The container ships OpenSSH 10.6 (alpine 3.25), which parses PQ key types
+natively. For key types the installed ssh-keygen cannot parse yet, keys
+are validated with a structural wire-format check (embedded key type must
+match the line) and their SHA256 fingerprint is computed locally.
 
 ## Development
 

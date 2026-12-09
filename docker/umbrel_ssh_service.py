@@ -5,6 +5,8 @@ Python 3 stdlib only. Manages a collection of public SSH keys and renders
 them into the authorized_keys files of the host users "root" and "umbrel".
 """
 
+import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -26,6 +28,26 @@ TARGETS = {
 
 KEYS_FILE = os.environ.get("KEYS_FILE", "/data/keys.json")
 LOCK = threading.Lock()
+
+# Post-quantum key type markers. OpenSSH 10.4 added the experimental
+# composite scheme mldsa44-ed25519 (public key type
+# ssh-mldsa44-ed25519@openssh.com); OpenSSH 10.6 enabled it as
+# ssh-mldsa44-ed25519. Further NIST-standardised schemes (ML-DSA,
+# SLH-DSA, ...) are expected, so the markers future-proof the check.
+PQ_TYPE_MARKERS = (
+    "mldsa", "ml-dsa", "dilithium",       # ML-DSA (FIPS 204)
+    "slh-dsa", "slhdsa", "sphincs",       # SLH-DSA (FIPS 205)
+    "xmss", "falcon", "picnic", "maysa",  # other PQ signature schemes
+)
+
+# Key types that must never be accepted.
+REJECTED_KEY_TYPES = {
+    "ssh-dss": "DSA keys are not accepted: DSA support was removed in OpenSSH 10.0",
+}
+
+MIN_RSA_BITS = 2048
+KEY_LINE_MAX = 16 * 1024  # PQ keys are much larger than classical ones
+REQUIRE_PQ = os.environ.get("REQUIRE_PQ", "0") == "1"
 
 
 # ---------------------------------------------------------------- helpers
@@ -52,9 +74,92 @@ def write_keys(data):
     os.replace(tmp, KEYS_FILE)
 
 
+def classify_key(key_line):
+    """Classify a public key line by algorithm family.
+
+    Returns a dict with:
+      algorithm  the key type token, e.g. "ssh-ed25519"
+      family     "pq" or "classical"
+      pq         True for post-quantum key types
+      rejected   reason the key must not be accepted, or None
+      warning    informational note about quantum resistance, or None
+    """
+    parts = key_line.split()
+    ktype = parts[0] if parts else ""
+    base = ktype.lower()
+    if base.endswith("@openssh.com"):
+        base = base[: -len("@openssh.com")]
+    base = base.removeprefix("ssh-")
+    rejected = REJECTED_KEY_TYPES.get(ktype)
+    is_pq = any(base.startswith(m) for m in PQ_TYPE_MARKERS)
+    if is_pq:
+        warning = ("Post-quantum key. The host sshd must support this "
+                   "algorithm to accept it.")
+        if "mldsa" in base:
+            warning += (" (ssh-mldsa44-ed25519 needs OpenSSH 10.6+ on the "
+                        "host, or 10.4+ with PubkeyAcceptedAlgorithms "
+                        "configured.)")
+    else:
+        warning = ("Not post-quantum: quantum resistance comes from the "
+                   "hybrid key exchange (mlkem768x25519-sha256), not from "
+                   "the key itself.")
+    return {
+        "algorithm": ktype,
+        "family": "pq" if is_pq else "classical",
+        "pq": is_pq,
+        "rejected": rejected,
+        "warning": None if rejected else warning,
+    }
+
+
+def fingerprint_from_blob(key_line):
+    """SHA256 fingerprint of the key blob, or None if not valid base64.
+
+    Computed locally so it also works for key types the installed
+    ssh-keygen is too old to know (e.g. PQ keys on OpenSSH < 10.4).
+    """
+    parts = key_line.split()
+    if len(parts) < 2:
+        return None
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return None
+    if not blob:
+        return None
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    return "SHA256:" + digest
+
+
+def structural_validate(key_line):
+    """Validate a key line without ssh-keygen.
+
+    Fallback for key types the local ssh-keygen is too old to know.
+    Checks that the blob is valid base64 and that the key type embedded
+    in the SSH wire format matches the type token on the line.
+    """
+    parts = key_line.split()
+    if len(parts) < 2:
+        return False
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+        tlen = int.from_bytes(blob[:4], "big")
+        if tlen < 4 or tlen > len(blob) - 4:
+            return False
+        embedded = blob[4:4 + tlen].decode("ascii")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return embedded == parts[0]
+
+
 def validate_key(key_line):
-    """Validate a public key line with ssh-keygen. Returns fingerprint or None."""
-    if not key_line or len(key_line) > 4096:
+    """Validate a public key line. Returns (fingerprint, bits) or None.
+
+    Validation uses ssh-keygen; for key types it does not know (e.g.
+    post-quantum keys on OpenSSH < 10.4) a structural wire-format check
+    is used instead. Bits are only reported for types ssh-keygen parses.
+    """
+    if not key_line or len(key_line) > KEY_LINE_MAX:
         return None
     # reject anything that is not a plain key line
     if key_line.startswith("#") or key_line.startswith("-"):
@@ -63,6 +168,9 @@ def validate_key(key_line):
     if len(parts) < 2 or not all(
         c.isalnum() or c in "+/=" for c in parts[1]
     ):
+        return None
+    fingerprint = fingerprint_from_blob(key_line)
+    if fingerprint is None:
         return None
     with tempfile.NamedTemporaryFile("w", suffix=".pub", delete=False) as f:
         f.write(key_line + "\n")
@@ -73,15 +181,36 @@ def validate_key(key_line):
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:
-            return result.stdout.strip()
-        return None
+            bits = None
+            tok = result.stdout.split()
+            if tok and tok[0].isdigit():
+                bits = int(tok[0])
+            return fingerprint, bits
     except (OSError, subprocess.SubprocessError):
-        return None
+        pass
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+    # ssh-keygen does not know this key type: accept post-quantum keys
+    # after a structural check, reject everything else.
+    if classify_key(key_line)["family"] == "pq" and structural_validate(key_line):
+        return fingerprint, None
+    return None
+
+
+def key_info(entry):
+    """Classification fields added to API responses for a collection entry."""
+    info = classify_key(entry.get("key", ""))
+    out = {
+        "algorithm": info["algorithm"],
+        "family": info["family"],
+        "pq": info["pq"],
+    }
+    if info["warning"]:
+        out["warning"] = info["warning"]
+    return out
 
 
 def parse_targets(raw):
@@ -200,7 +329,8 @@ class SshHandler(BaseHTTPRequestHandler):
         with LOCK:
             data = read_keys()
             if method == "GET":
-                self.send_json(200, data)
+                keys = [dict(k, **key_info(k)) for k in data["keys"]]
+                self.send_json(200, {"keys": keys})
                 return
 
             body = self.read_json_body()
@@ -210,9 +340,20 @@ class SshHandler(BaseHTTPRequestHandler):
 
             if method == "POST":
                 key_line = (body.get("key") or "").strip()
-                fingerprint = validate_key(key_line)
-                if fingerprint is None:
+                info = classify_key(key_line)
+                if info["rejected"]:
+                    self.send_json(400, {"error": info["rejected"]})
+                    return
+                result = validate_key(key_line)
+                if result is None:
                     self.send_json(400, {"error": "invalid public key"})
+                    return
+                fingerprint, bits = result
+                if info["algorithm"] == "ssh-rsa" and bits is not None and bits < MIN_RSA_BITS:
+                    self.send_json(400, {"error": f"RSA key too small: {bits} bits, minimum is {MIN_RSA_BITS}"})
+                    return
+                if REQUIRE_PQ and not info["pq"]:
+                    self.send_json(400, {"error": "REQUIRE_PQ is set: only post-quantum keys are accepted"})
                     return
                 entry = {
                     "id": str(uuid.uuid4()),
@@ -225,7 +366,10 @@ class SshHandler(BaseHTTPRequestHandler):
                 data["keys"].append(entry)
                 write_keys(data)
                 sync_all()
-                self.send_json(201, entry)
+                response = dict(entry)
+                if info["warning"]:
+                    response["warning"] = info["warning"]
+                self.send_json(201, response)
                 return
 
             key_id = self.path.split("/")[-1]
@@ -319,6 +463,10 @@ def render_page():
   .del { background: none; border: 1px solid #cf222e; color: #cf222e; border-radius: 6px; }
   .muted { opacity: .7; font-size: .85rem; }
   .error { color: #cf222e; }
+  .badge { display: inline-block; padding: 0 8px; border-radius: 10px; font-size: .75rem; vertical-align: middle; font-family: system-ui, sans-serif; }
+  .badge.pq { background: #1a7f37; color: #fff; }
+  .badge.classical { background: color-mix(in srgb, currentColor 15%, transparent); }
+  .warn { color: #9a6700; font-size: .85rem; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -336,6 +484,14 @@ def render_page():
   <p id="msg" class="error"></p>
 </form>
 
+<p class="muted">
+  Post-quantum check: every key is classified as <strong>PQ</strong>
+  (e.g. <code>ssh-mldsa44-ed25519</code>, OpenSSH 10.6+) or
+  <strong>classical</strong> (ed25519/ECDSA/RSA). Classical keys are not
+  post-quantum; protection in transit comes from the hybrid key exchange
+  (<code>mlkem768x25519-sha256</code>). DSA and RSA&nbsp;&lt;&nbsp;2048 are rejected.
+</p>
+
 <div id="list"></div>
 
 <p class="muted">
@@ -352,9 +508,14 @@ async function load() {
   for (const k of data.keys) {
     const div = document.createElement('div');
     div.className = 'key';
+    const badge = k.pq
+      ? '<span class="badge pq" title="Post-quantum key">PQ</span>'
+      : '<span class="badge classical" title="Classical key, not post-quantum">classical</span>';
+    const warn = k.warning ? `<div class="warn">${esc(k.warning)}</div>` : '';
     div.innerHTML = `
-      <div class="fingerprint">${esc(k.fingerprint)}</div>
-      <div class="meta">${esc(k.comment)} &middot; added ${esc(k.added_at)}</div>
+      <div class="fingerprint">${esc(k.fingerprint)} ${badge}</div>
+      <div class="meta">${esc(k.algorithm)} &middot; ${esc(k.comment)} &middot; added ${esc(k.added_at)}</div>
+      ${warn}
       <div class="targets">
         <label><input type="checkbox" ${k.targets.includes('root')?'checked':''} onchange="setTargets('${k.id}', this.checked, document.getElementById('u-${k.id}').checked)"> root</label>
         <label><input type="checkbox" id="u-${k.id}" ${k.targets.includes('umbrel')?'checked':''} onchange="setTargets('${k.id}', document.getElementById('r-${k.id}')?.checked ?? this.checked, this.checked)"> umbrel</label>
@@ -367,6 +528,7 @@ async function addKey(e) {
   e.preventDefault();
   const msg = document.getElementById('msg');
   msg.textContent = '';
+  msg.className = 'error';
   const targets = [];
   if (document.getElementById('t-root').checked) targets.push('root');
   if (document.getElementById('t-umbrel').checked) targets.push('umbrel');
@@ -376,6 +538,8 @@ async function addKey(e) {
     body: JSON.stringify({ key: document.getElementById('key').value, comment: document.getElementById('comment').value, targets })
   });
   if (!res.ok) { msg.textContent = (await res.json()).error; return; }
+  const data = await res.json();
+  if (data.warning) { msg.textContent = data.warning; msg.className = 'warn'; }
   document.getElementById('key').value = '';
   document.getElementById('comment').value = '';
   load();

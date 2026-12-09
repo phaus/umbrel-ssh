@@ -6,11 +6,38 @@ COPY docker/entrypoint.sh /entrypoint.sh
 COPY docker/keys.json /tmp/test-keys.json
 RUN chmod +x /entrypoint.sh
 ENV KEYS_FILE=/tmp/test-keys.json ROOT_HOME=/tmp/mock-root UMBREL_HOME=/tmp/mock-umbrel
-# smoke: import, sync to mock homes, verify managed sections
+# smoke: PQ classification, structural validation, import, sync to mock homes
 RUN python3 <<'EOF'
-import os, sys
+import base64, os, subprocess, sys, tempfile
 sys.path.insert(0, "/app")
 import umbrel_ssh_service as svc
+
+# PQ classification (pure string checks, no key material needed)
+assert svc.classify_key("ssh-ed25519 AAAA")["family"] == "classical"
+assert svc.classify_key("sk-ssh-ed25519@openssh.com AAAA")["family"] == "classical"
+assert svc.classify_key("ssh-mldsa44-ed25519@openssh.com AAAA")["pq"]
+assert svc.classify_key("ssh-mldsa44-ed25519 AAAA")["pq"]
+assert svc.classify_key("ml-dsa-65 AAAA")["pq"]
+assert svc.classify_key("ssh-dss AAAA")["rejected"]
+
+# structural validation of a synthetic PQ blob (ssh-keygen cannot parse it)
+t = b"ssh-mldsa44-ed25519@openssh.com"
+blob = len(t).to_bytes(4, "big") + t + bytes(range(256)) * 6
+line = t.decode() + " " + base64.b64encode(blob).decode()
+assert svc.structural_validate(line)
+assert not svc.structural_validate("ssh-mldsa44-ed25519@openssh.com " + base64.b64encode(b"short").decode())
+fp, bits = svc.validate_key(line)
+assert fp and fp.startswith("SHA256:") and bits is None
+
+# fingerprint matches ssh-keygen for a classical key
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "k")
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", p, "-C", "test"], check=True, capture_output=True)
+    keyline = open(p + ".pub").read().strip()
+    fp2, bits2 = svc.validate_key(keyline)
+    ref = subprocess.run(["ssh-keygen", "-l", "-f", p + ".pub"], capture_output=True, text=True).stdout
+    assert fp2 and fp2 in ref and bits2 == 256
+
 results = svc.sync_all()
 assert set(results) == {"root", "umbrel"}
 for path in results.values():
